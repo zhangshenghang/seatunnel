@@ -664,6 +664,17 @@ public class SubPlan {
         }
     }
 
+    /** Called with the restore gate held, from reset through replacement dispatch. */
+    private boolean restartPipeline() {
+        if (!jobMaster.isNeedRestore() || !prepareRestorePipeline()) {
+            return false;
+        }
+        jobMaster.releasePipelineResource(this);
+        jobMaster.preApplyResources(this);
+        restorePipeline();
+        return true;
+    }
+
     /** restore the pipeline when pipeline failed or canceled by error. */
     public void restorePipeline() {
         try {
@@ -903,10 +914,8 @@ public class SubPlan {
                 break;
             case FAILED:
             case CANCELED:
-                if (checkNeedRestore(state) && prepareRestorePipeline()) {
-                    jobMaster.releasePipelineResource(this);
-                    jobMaster.preApplyResources(this);
-                    restorePipeline();
+                if (checkNeedRestore(state)
+                        && jobMaster.getPhysicalPlan().tryRestorePipeline(this::restartPipeline)) {
                     return;
                 }
                 subPlanDone(state);

@@ -132,6 +132,24 @@ class PhysicalPlanPendingCancelRetryTest {
     }
 
     @Test
+    void shouldRejectRetryAuthorizedBeforeSavepoint() {
+        PhysicalPlan plan = newPlan();
+        jobState.set(JobStatus.RUNNING);
+        Assertions.assertTrue(plan.tryRestorePipeline(() -> true));
+
+        plan.savepointJob();
+
+        Assertions.assertEquals(JobStatus.DOING_SAVEPOINT, jobState.get());
+        Assertions.assertFalse(
+                plan.tryRestorePipeline(
+                        () -> {
+                            jobMaster.preApplyResources(pipeline);
+                            return true;
+                        }));
+        verify(jobMaster, never()).preApplyResources(pipeline);
+    }
+
+    @Test
     void shouldKeepTheCancelOwnedWhenTheBudgetExpiresAndReleaseOnRetry() {
         PhysicalPlan plan = newPlan();
         // The retained worker execution is still active when the first budget expires, and the

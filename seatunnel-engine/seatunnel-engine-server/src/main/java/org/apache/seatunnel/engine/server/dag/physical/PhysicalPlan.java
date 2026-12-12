@@ -46,6 +46,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 @Slf4j
 public class PhysicalPlan {
@@ -71,6 +73,8 @@ public class PhysicalPlan {
     private static final long PENDING_CANCEL_RECLAIM_RETRY_INTERVAL_MILLIS = 5_000L;
 
     private final List<SubPlan> pipelineList;
+
+    private final ReentrantReadWriteLock restoreGate = new ReentrantReadWriteLock();
 
     private final AtomicInteger finishedPipelineNum = new AtomicInteger(0);
 
@@ -402,7 +406,38 @@ public class PhysicalPlan {
         return true;
     }
 
+    /**
+     * Revalidate a retry before resetting its terminal state. Pipelines can restore concurrently. A
+     * subplan already holds its own monitor, so it must never wait for the savepoint writer.
+     */
+    boolean tryRestorePipeline(BooleanSupplier restore) {
+        if (!restoreGate.readLock().tryLock()) {
+            return false;
+        }
+        try {
+            JobStatus status = getJobStatus();
+            return status != null
+                    && !status.isEndState()
+                    && status != JobStatus.DOING_SAVEPOINT
+                    && status != JobStatus.CANCELING
+                    && status != JobStatus.FAILING
+                    && restore.getAsBoolean();
+        } finally {
+            restoreGate.readLock().unlock();
+        }
+    }
+
+    /** Publish the savepoint state only after previously authorized restores have finished. */
     public void savepointJob() {
+        restoreGate.writeLock().lock();
+        try {
+            beginSavepoint();
+        } finally {
+            restoreGate.writeLock().unlock();
+        }
+    }
+
+    private void beginSavepoint() {
         JobStatus jobStatus = getJobStatus();
         if (jobStatus.isEndState()) {
             log.warn(
