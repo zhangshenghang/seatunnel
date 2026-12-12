@@ -78,6 +78,53 @@ class CoordinatorServiceJobCleanupTest extends AbstractSeaTunnelServerTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void testCleanupWaitsForPendingAdmissionAndProtectsReplacement() throws Exception {
+        CoordinatorService coordinator = server.getCoordinatorService();
+        long jobId = System.currentTimeMillis();
+        IMap<Long, JobCleanupRecord> records =
+                nodeEngine.getHazelcastInstance().getMap(Constant.IMAP_PENDING_JOB_CLEANUP);
+        IMap<Long, JobInfo> owners =
+                nodeEngine.getHazelcastInstance().getMap(Constant.IMAP_RUNNING_JOB_INFO);
+        IMap<Object, Object> states =
+                nodeEngine.getHazelcastInstance().getMap(Constant.IMAP_RUNNING_JOB_STATE);
+        Set<Long> pending =
+                (Set<Long>) ReflectionUtils.getField(coordinator, "schedulingPendingJobIds").get();
+        JobCleanupRecord record =
+                new JobCleanupRecord(
+                        100L, JobStatus.CANCELED, stateKeys(jobId), stateKeys(jobId), 0L);
+        ResourceManager manager = coordinator.getResourceManager();
+        SlotProfile slot = null;
+        try {
+            owners.put(jobId, new JobInfo(100L, null));
+            states.put(jobId, JobStatus.CANCELED);
+            records.put(jobId, record);
+            pending.add(jobId);
+            coordinator.runPendingJobCleanupOnce();
+            Assertions.assertEquals(record, records.get(jobId));
+            Assertions.assertTrue(owners.containsKey(jobId));
+
+            pending.remove(jobId);
+            owners.put(jobId, new JobInfo(200L, null));
+            states.put(jobId, JobStatus.RUNNING);
+            slot = manager.applyResource(jobId, new ResourceProfile(), null).get();
+            coordinator.runPendingJobCleanupOnce();
+            Assertions.assertTrue(manager.slotActiveCheck(slot));
+            Assertions.assertEquals(JobStatus.RUNNING, states.get(jobId));
+            Assertions.assertFalse(records.containsKey(jobId));
+            Assertions.assertFalse(owners.isLocked(jobId));
+        } finally {
+            pending.remove(jobId);
+            if (slot != null) {
+                manager.releaseResource(jobId, slot).join();
+            }
+            owners.remove(jobId);
+            states.remove(jobId);
+            records.remove(jobId);
+        }
+    }
+
+    @Test
     void testCleanupRemovesStateWhenOwnerMatches() {
         CoordinatorService coordinatorService = server.getCoordinatorService();
         long jobId = System.currentTimeMillis();

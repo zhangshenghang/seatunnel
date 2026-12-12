@@ -1103,49 +1103,37 @@ public class CoordinatorService {
             return;
         }
 
-        JobInfo currentJobInfo = runningJobInfoIMap.get(jobId);
-        if (currentJobInfo == null) {
-            // The execution that created this record is gone, so this record is its only remaining
-            // owner: return the fixed capacity it still holds before the state that describes the
-            // job is dropped.
+        // A pending pre-apply can still return a grant after cancellation. Keep the durable
+        // cleanup record until the scheduler has finished handing off or draining that round.
+        if (schedulingPendingJobIds.contains(jobId) || !runningJobInfoIMap.tryLock(jobId)) {
+            schedulePendingJobCleanup(jobId, record, TERMINAL_SLOT_CLEANUP_RETRY_DELAY_MS);
+            return;
+        }
+        try {
+            // A same-id submission must publish JobInfo before it can allocate. Exclude that
+            // publication from the owner check through the last release and state removal.
+            if (!record.equals(pendingJobCleanupIMap.get(jobId))) {
+                return;
+            }
+            JobInfo currentJobInfo = runningJobInfoIMap.get(jobId);
+            if (currentJobInfo != null
+                    && !isCleanupOwnedByCurrentJob(currentJobInfo, jobId, record)) {
+                removePendingJobCleanupRecord(jobId, record);
+                return;
+            }
             if (!releaseTerminalJobOwnedSlots(jobId)) {
+                schedulePendingJobCleanup(jobId, record, TERMINAL_SLOT_CLEANUP_RETRY_DELAY_MS);
+                return;
+            }
+            if (currentJobInfo != null && !runningJobInfoIMap.remove(jobId, currentJobInfo)) {
                 schedulePendingJobCleanup(jobId, record, TERMINAL_SLOT_CLEANUP_RETRY_DELAY_MS);
                 return;
             }
             cleanupPendingJobStateMaps(record);
             removePendingJobCleanupRecord(jobId, record);
-            return;
+        } finally {
+            runningJobInfoIMap.unlock(jobId);
         }
-        if (!isCleanupOwnedByCurrentJob(currentJobInfo, jobId, record)) {
-            removePendingJobCleanupRecord(jobId, record);
-            return;
-        }
-
-        if (!runningJobInfoIMap.remove(jobId, currentJobInfo)) {
-            JobInfo latestJobInfo = runningJobInfoIMap.get(jobId);
-            if (latestJobInfo == null) {
-                if (!releaseTerminalJobOwnedSlots(jobId)) {
-                    schedulePendingJobCleanup(jobId, record, TERMINAL_SLOT_CLEANUP_RETRY_DELAY_MS);
-                    return;
-                }
-                cleanupPendingJobStateMaps(record);
-                removePendingJobCleanupRecord(jobId, record);
-            } else if (!Objects.equals(
-                    latestJobInfo.getInitializationTimestamp(),
-                    record.getOwnerInitializationTimestamp())) {
-                removePendingJobCleanupRecord(jobId, record);
-            }
-            return;
-        }
-
-        if (!releaseTerminalJobOwnedSlots(jobId)) {
-            // The cleanup record is the durable owner of this release: keep it and retry after a
-            // bounded delay instead of dropping the only handle on the remaining allocations.
-            schedulePendingJobCleanup(jobId, record, TERMINAL_SLOT_CLEANUP_RETRY_DELAY_MS);
-            return;
-        }
-        cleanupPendingJobStateMaps(record);
-        removePendingJobCleanupRecord(jobId, record);
     }
 
     private void removePendingJobCleanupRecord(long jobId, JobCleanupRecord record) {
@@ -1579,19 +1567,36 @@ public class CoordinatorService {
     }
 
     private void cleanupTerminalZombieJob(long jobId, JobInfo jobInfo, JobStatus finalStatus) {
+        runningJobInfoIMap.lock(jobId);
+        try {
+            JobInfo current = runningJobInfoIMap.get(jobId);
+            if (current != null
+                    && !Objects.equals(
+                            current.getInitializationTimestamp(),
+                            jobInfo.getInitializationTimestamp())) {
+                return;
+            }
+            cleanupTerminalZombieUnderLock(jobId, jobInfo, finalStatus);
+        } finally {
+            runningJobInfoIMap.unlock(jobId);
+        }
+    }
+
+    private void cleanupTerminalZombieUnderLock(
+            long jobId, JobInfo jobInfo, JobStatus finalStatus) {
         JobImmutableInformation jobImmutableInformation = restoreJobImmutableInformation(jobInfo);
         cleanupTerminalZombieCheckpointIfNecessary(jobId, jobImmutableInformation, finalStatus);
         persistTerminalZombieHistoryIfNecessary(jobId, jobImmutableInformation, finalStatus);
         JobCleanupRecord cleanupRecord =
                 createTerminalZombieCleanupRecord(jobId, jobInfo, finalStatus);
-        if (!releaseTerminalJobOwnedSlots(jobId) && pendingJobCleanupIMap != null) {
+        if ((schedulingPendingJobIds.contains(jobId) || !releaseTerminalJobOwnedSlots(jobId))
+                && pendingJobCleanupIMap != null) {
             // This job had no delayed cleanup record, so the release would have no other owner
-            // after
-            // the state of the job is dropped. Record the obligation and let the delayed cleanup
+            // after the state of the job is dropped. Record the obligation and let the delayed
+            // cleanup
             // retry it instead of losing the only handle on the remaining capacity.
             pendingJobCleanupIMap.put(jobId, cleanupRecord);
             schedulePendingJobCleanup(jobId, cleanupRecord);
-            runningJobInfoIMap.remove(jobId);
             return;
         }
         cleanupPendingJobStateMaps(cleanupRecord);
@@ -1599,10 +1604,24 @@ public class CoordinatorService {
     }
 
     private void cleanupPendingJobStateForRestore(long jobId, JobCleanupRecord record) {
-        removeKeys(runningJobStateIMap, record.getStateKeys());
-        removeKeys(runningJobStateTimestampsIMap, record.getTimestampKeys());
-        removePendingJobCleanupRecord(jobId, record);
-        runningJobInfoIMap.remove(jobId);
+        runningJobInfoIMap.lock(jobId);
+        try {
+            if (!record.equals(pendingJobCleanupIMap.get(jobId))
+                    || !isCleanupOwnedByCurrentJob(jobId, record)) {
+                return;
+            }
+            if (schedulingPendingJobIds.contains(jobId) || !releaseTerminalJobOwnedSlots(jobId)) {
+                throw new JobException(
+                        String.format(
+                                "Job %s is still releasing its previous slots, please retry later.",
+                                jobId));
+            }
+            cleanupPendingJobStateMaps(record);
+            removePendingJobCleanupRecord(jobId, record);
+            runningJobInfoIMap.remove(jobId);
+        } finally {
+            runningJobInfoIMap.unlock(jobId);
+        }
     }
 
     /**
