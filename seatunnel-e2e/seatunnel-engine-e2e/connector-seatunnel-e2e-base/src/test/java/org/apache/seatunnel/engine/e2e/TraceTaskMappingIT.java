@@ -42,7 +42,6 @@ import com.hazelcast.instance.impl.HazelcastInstanceImpl;
 import io.restassured.path.json.JsonPath;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -334,8 +333,7 @@ public class TraceTaskMappingIT {
                 unknown.get("jobId"),
                 "The unknown job id must be echoed back");
         Assertions.assertTrue(
-                fetchMapping(memberPort(otherMember), unknownJobId).isEmpty(),
-                "An unknown job must have an empty task mapping");
+                mappingItems(unknown).isEmpty(), "An unknown job must have an empty task mapping");
     }
 
     /**
@@ -352,8 +350,7 @@ public class TraceTaskMappingIT {
                 String.valueOf(jobId), mapping.get("jobId"), "jobId of " + description);
         Assertions.assertNotNull(mapping.get("generatedAt"), "generatedAt of " + description);
 
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> items = (List<Map<String, Object>>) mapping.get("items");
+        List<Map<String, Object>> items = mappingItems(mapping);
         Assertions.assertFalse(items.isEmpty(), "No tasks mapped for " + description);
 
         Set<Object> taskIds = new HashSet<>();
@@ -387,11 +384,13 @@ public class TraceTaskMappingIT {
 
     /** Fetches the mapping and returns its task items, an empty list when nothing is mapped. */
     private List<Map<String, Object>> fetchMapping(int port, long jobId) {
-        Map<String, Object> mapping = fetchMappingAsMap(port, jobId);
+        return mappingItems(fetchMappingAsMap(port, jobId));
+    }
+
+    /** Even terminal and unknown jobs must return an explicit JSON array. */
+    private static List<Map<String, Object>> mappingItems(Map<String, Object> mapping) {
         Object items = mapping.get("items");
-        if (!(items instanceof List)) {
-            return new ArrayList<>();
-        }
+        Assertions.assertTrue(items instanceof List, "Expected an items array in " + mapping);
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> taskItems = (List<Map<String, Object>>) items;
         return taskItems;
