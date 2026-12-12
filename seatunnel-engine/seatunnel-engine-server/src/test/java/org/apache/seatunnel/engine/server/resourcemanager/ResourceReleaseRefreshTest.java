@@ -19,6 +19,7 @@ package org.apache.seatunnel.engine.server.resourcemanager;
 
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
+import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.ReleaseSlotOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.SyncWorkerProfileOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfile;
@@ -27,6 +28,7 @@ import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import com.hazelcast.cluster.Address;
@@ -40,6 +42,24 @@ import java.util.Collections;
 public class ResourceReleaseRefreshTest {
 
     private static final long JOB_ID = 100L;
+
+    @Test
+    public void testWorkerReturnsPostReleaseProfileForLegacyMasters() throws Exception {
+        Address worker = new Address("localhost", 5801);
+        SlotProfile slot = new SlotProfile(worker, 1, new ResourceProfile(), "sequence");
+        WorkerProfile released = workerProfile(worker, new SlotProfile[0]);
+        SeaTunnelServer server = Mockito.mock(SeaTunnelServer.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(server.getSlotService().getWorkerProfile()).thenReturn(released);
+        ReleaseSlotOperation operation = new ReleaseSlotOperation(JOB_ID, slot);
+        operation.setService(server);
+
+        operation.runInternal();
+
+        InOrder order = Mockito.inOrder(server.getSlotService());
+        order.verify(server.getSlotService()).releaseSlot(JOB_ID, slot);
+        order.verify(server.getSlotService()).getWorkerProfile();
+        Assertions.assertSame(released, operation.getResponse());
+    }
 
     @Test
     public void testReleaseResourcesRefreshesWorkerProfileAfterBatchRelease() throws Exception {
@@ -119,7 +139,8 @@ public class ResourceReleaseRefreshTest {
         protected <E> CompletableFuture<E> sendToMember(Operation operation, Address address) {
             if (operation instanceof ReleaseSlotOperation) {
                 releaseCalls++;
-                return (CompletableFuture<E>) CompletableFuture.completedFuture(null);
+                return (CompletableFuture<E>)
+                        CompletableFuture.completedFuture(registerWorker.get(address));
             }
             if (operation instanceof SyncWorkerProfileOperation) {
                 refreshCalls++;

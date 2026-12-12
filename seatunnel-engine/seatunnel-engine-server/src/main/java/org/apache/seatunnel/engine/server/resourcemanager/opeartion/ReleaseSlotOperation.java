@@ -19,6 +19,7 @@ package org.apache.seatunnel.engine.server.resourcemanager.opeartion;
 
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
+import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 import org.apache.seatunnel.engine.server.serializable.ResourceDataSerializerHook;
 import org.apache.seatunnel.engine.server.service.slot.WrongTargetSlotException;
 import org.apache.seatunnel.engine.server.task.operation.TracingOperation;
@@ -35,6 +36,7 @@ public class ReleaseSlotOperation extends TracingOperation implements Identified
 
     private long jobID;
     private SlotProfile slotProfile;
+    private WorkerProfile result;
 
     public ReleaseSlotOperation() {}
 
@@ -54,6 +56,14 @@ public class ReleaseSlotOperation extends TracingOperation implements Identified
                     jobID,
                     slotProfile);
         }
+        // Older masters pass this response directly to heartbeat. New masters ignore it and
+        // request a fresh snapshot once all releases on the worker have completed.
+        result = server.getSlotService().getWorkerProfile();
+    }
+
+    @Override
+    public Object getResponse() {
+        return result;
     }
 
     @Override
