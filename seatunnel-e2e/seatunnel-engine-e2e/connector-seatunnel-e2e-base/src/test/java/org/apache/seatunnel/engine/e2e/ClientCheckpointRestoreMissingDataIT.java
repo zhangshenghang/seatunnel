@@ -117,6 +117,10 @@ public class ClientCheckpointRestoreMissingDataIT {
                     clusterConfig.getEngineConfig().getCheckpointConfig().getStorage();
             storage.setStorage("localfile");
             storage.getStoragePluginConfig().put("namespace", namespace.toString());
+            // The streaming source keeps producing checkpoints while this test selects and copies
+            // one of them. Retain enough candidates that periodic pruning cannot remove the
+            // selected checkpoint file between selection and the backup copy.
+            storage.setMaxRetainedCheckpoints(1000);
 
             ClientConfig clientConfig = ConfigProvider.locateAndGetClientConfig();
             clientConfig.setClusterName(TestUtils.getClusterName(testClusterName));
