@@ -48,6 +48,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -418,6 +419,11 @@ public abstract class AbstractResourceManager implements ResourceManager {
 
     @Override
     public void heartbeat(WorkerProfile workerProfile) {
+        heartbeat(workerProfile, null);
+    }
+
+    @Override
+    public void heartbeat(WorkerProfile workerProfile, UUID senderMemberUuid) {
         Address workerAddress = workerProfile.getAddress();
         boolean registering = !registerWorker.containsKey(workerAddress);
         if (registering) {
@@ -427,25 +433,44 @@ public abstract class AbstractResourceManager implements ResourceManager {
             log.debug("received worker heartbeat from: " + workerAddress);
         }
 
-        if (slotAllocationStrategy instanceof SystemLoadStrategy) {
-            SystemLoadInfo load = workerProfile.getSystemLoadInfo();
-            if (load != null) {
-                // Serialize sample publication with removal for this address. An ordinary
-                // heartbeat must not recreate the entry if the worker left in the meantime.
-                registerWorker.compute(
-                        workerAddress,
-                        (address, previous) -> {
-                            if (!registering && previous == null) {
-                                return null;
-                            }
-                            ((SystemLoadStrategy) slotAllocationStrategy)
-                                    .updateWorkerLoad(address, load);
-                            return workerProfile;
-                        });
-                return;
-            }
+        SystemLoadInfo load =
+                slotAllocationStrategy instanceof SystemLoadStrategy
+                        ? workerProfile.getSystemLoadInfo()
+                        : null;
+        // Serialize the publication with removal for this address and validate the sender member
+        // inside the same compute: the member at the address can be replaced while the heartbeat
+        // waits for a new worker's reset, and a delayed heartbeat from the retired member must not
+        // overwrite the replacement's capacity view.
+        registerWorker.compute(
+                workerAddress,
+                (address, previous) -> {
+                    if (isHeartbeatFromRetiredMember(address, senderMemberUuid)) {
+                        return previous;
+                    }
+                    // An ordinary heartbeat must not recreate the entry if the worker left in the
+                    // meantime.
+                    if (!registering && previous == null) {
+                        return null;
+                    }
+                    if (load != null) {
+                        ((SystemLoadStrategy) slotAllocationStrategy)
+                                .updateWorkerLoad(address, load);
+                    }
+                    return workerProfile;
+                });
+    }
+
+    /**
+     * Whether the heartbeat sender is no longer the cluster member present at the address. A {@code
+     * null} sender identity keeps the address-only behavior used by internal refresh calls and
+     * tests.
+     */
+    private boolean isHeartbeatFromRetiredMember(Address address, UUID senderMemberUuid) {
+        if (senderMemberUuid == null || nodeEngine == null) {
+            return false;
         }
-        registerWorker.put(workerAddress, workerProfile);
+        Member currentMember = nodeEngine.getClusterService().getMember(address);
+        return currentMember == null || !senderMemberUuid.equals(currentMember.getUuid());
     }
 
     @Override

@@ -21,7 +21,13 @@ import org.apache.seatunnel.shade.com.google.common.collect.EvictingQueue;
 
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.server.AllocateStrategy;
+import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
+import org.apache.seatunnel.engine.server.CoordinatorService;
+import org.apache.seatunnel.engine.server.SeaTunnelServer;
+import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.StandaloneResourceManager;
+import org.apache.seatunnel.engine.server.resourcemanager.opeartion.ResetResourceOperation;
+import org.apache.seatunnel.engine.server.resourcemanager.opeartion.WorkerHeartbeatOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotAssignedProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SystemLoadInfo;
@@ -31,8 +37,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.hazelcast.cluster.Address;
+import com.hazelcast.cluster.impl.MemberImpl;
 import com.hazelcast.internal.services.MembershipServiceEvent;
 import com.hazelcast.spi.impl.NodeEngine;
+import com.hazelcast.spi.impl.operationservice.Operation;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
@@ -40,6 +48,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Verifies that slot allocation bookkeeping is isolated per job and thread-safe. */
@@ -287,6 +297,112 @@ class SlotAllocationStrategyTest {
     }
 
     @Test
+    void delayedHeartbeatFromRetiredMemberCannotOverwriteReplacement() {
+        EngineConfig config = new EngineConfig();
+        config.getSlotServiceConfig().setAllocateStrategy(AllocateStrategy.SYSTEM_LOAD);
+        UUID oldMemberUuid = UUID.randomUUID();
+        UUID newMemberUuid = UUID.randomUUID();
+        MemberImpl oldMember = memberWithUuid(oldMemberUuid);
+        MemberImpl newMember = memberWithUuid(newMemberUuid);
+        NodeEngine nodeEngine = mock(NodeEngine.class, RETURNS_DEEP_STUBS);
+        when(nodeEngine.getClusterService().getMember(workerOneAddress)).thenReturn(oldMember);
+        StandaloneResourceManager manager =
+                new StandaloneResourceManager(nodeEngine, config) {
+                    @Override
+                    protected <E> CompletableFuture<E> sendToMember(
+                            Operation operation, Address address) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                };
+        try {
+            SystemLoadStrategy strategy = (SystemLoadStrategy) manager.getSlotAllocationStrategy();
+            manager.getRegisterWorker().put(workerOneAddress, workerOne);
+            strategy.updateWorkerLoad(workerOneAddress, new SystemLoadInfo(0.1, 0.1));
+
+            WorkerProfile replacement = worker(workerOneAddress);
+            MembershipServiceEvent removal = mock(MembershipServiceEvent.class, RETURNS_DEEP_STUBS);
+            when(removal.getMember().getAddress()).thenReturn(workerOneAddress);
+
+            when(workerOne.getSystemLoadInfo())
+                    .thenAnswer(
+                            invocation -> {
+                                // The member at the address is replaced after the old heartbeat has
+                                // read its snapshot, before the registry update.
+                                when(nodeEngine.getClusterService().getMember(workerOneAddress))
+                                        .thenReturn(newMember);
+                                manager.memberRemoved(removal);
+                                manager.heartbeat(replacement, newMemberUuid);
+                                return new SystemLoadInfo(0.1, 0.1);
+                            });
+
+            manager.heartbeat(workerOne, oldMemberUuid);
+
+            assertSame(replacement, manager.getRegisterWorker().get(workerOneAddress));
+            assertFalse(strategy.hasLoadInfo(workerOneAddress));
+        } finally {
+            manager.close();
+        }
+    }
+
+    @Test
+    void registeringHeartbeatCannotOverwriteReplacementThatRegisteredDuringReset() {
+        EngineConfig config = new EngineConfig();
+        config.getSlotServiceConfig().setAllocateStrategy(AllocateStrategy.SYSTEM_LOAD);
+        UUID oldMemberUuid = UUID.randomUUID();
+        UUID newMemberUuid = UUID.randomUUID();
+        MemberImpl oldMember = memberWithUuid(oldMemberUuid);
+        MemberImpl newMember = memberWithUuid(newMemberUuid);
+        NodeEngine nodeEngine = mock(NodeEngine.class, RETURNS_DEEP_STUBS);
+        when(nodeEngine.getClusterService().getMember(workerOneAddress)).thenReturn(oldMember);
+        WorkerProfile replacement = worker(workerOneAddress);
+        StandaloneResourceManager manager =
+                new StandaloneResourceManager(nodeEngine, config) {
+                    @Override
+                    protected <E> CompletableFuture<E> sendToMember(
+                            Operation operation, Address address) {
+                        if (operation instanceof ResetResourceOperation) {
+                            // A replacement member registers at the same address while the old
+                            // member's registration reset is still in flight.
+                            when(nodeEngine.getClusterService().getMember(workerOneAddress))
+                                    .thenReturn(newMember);
+                            getRegisterWorker().put(workerOneAddress, replacement);
+                        }
+                        return CompletableFuture.completedFuture(null);
+                    }
+                };
+        try {
+            SystemLoadStrategy strategy = (SystemLoadStrategy) manager.getSlotAllocationStrategy();
+            when(workerOne.getSystemLoadInfo()).thenReturn(new SystemLoadInfo(0.1, 0.1));
+
+            manager.heartbeat(workerOne, oldMemberUuid);
+
+            assertSame(replacement, manager.getRegisterWorker().get(workerOneAddress));
+            assertFalse(strategy.hasLoadInfo(workerOneAddress));
+        } finally {
+            manager.close();
+        }
+    }
+
+    @Test
+    void legacyHeartbeatOperationBindsCallerMemberUuid() throws Exception {
+        NodeEngine nodeEngine = mock(NodeEngine.class, RETURNS_DEEP_STUBS);
+        SeaTunnelServer server = mock(SeaTunnelServer.class);
+        CoordinatorService coordinatorService = mock(CoordinatorService.class);
+        ResourceManager resourceManager = mock(ResourceManager.class);
+        when(nodeEngine.getService(SeaTunnelServer.SERVICE_NAME)).thenReturn(server);
+        when(server.getCoordinatorService()).thenReturn(coordinatorService);
+        when(coordinatorService.getResourceManager()).thenReturn(resourceManager);
+
+        UUID callerMemberUuid = UUID.randomUUID();
+        WorkerHeartbeatOperation operation = new WorkerHeartbeatOperation(workerOne);
+        operation.setNodeEngine(nodeEngine);
+        operation.setCallerUuid(callerMemberUuid);
+        operation.run();
+
+        verify(resourceManager).heartbeat(workerOne, callerMemberUuid);
+    }
+
+    @Test
     void systemLoadSelectsAWorkerWithoutAPreApplyReset() {
         SystemLoadStrategy strategy = new SystemLoadStrategy(loadMap(0.2, 0.2));
 
@@ -324,6 +440,12 @@ class SlotAllocationStrategyTest {
         when(worker.getAssignedSlots()).thenReturn(new SlotProfile[0]);
         when(worker.getUnassignedSlots()).thenReturn(new SlotProfile[SLOTS_PER_WORKER]);
         return worker;
+    }
+
+    private static MemberImpl memberWithUuid(UUID memberUuid) {
+        MemberImpl member = mock(MemberImpl.class);
+        when(member.getUuid()).thenReturn(memberUuid);
+        return member;
     }
 
     private int recordedSlots(SlotRatioStrategy strategy, long jobId) {
