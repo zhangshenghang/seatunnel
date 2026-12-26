@@ -19,10 +19,12 @@ package org.apache.seatunnel.engine.server.resourcemanager;
 
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
+import org.apache.seatunnel.engine.server.CoordinatorService;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.ReleaseSlotOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.ResetResourceOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.SyncWorkerProfileOperation;
+import org.apache.seatunnel.engine.server.resourcemanager.opeartion.WorkerHeartbeatOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
@@ -393,6 +395,55 @@ public class ResourceReleaseRefreshTest {
         Assertions.assertSame(replacement, resourceManager.registerWorker.get(worker));
         Assertions.assertEquals(
                 2, resourceManager.getUnassignedSlots(Collections.emptyMap()).size());
+    }
+
+    @Test
+    public void testDelayedLegacyHeartbeatFromRetiredMemberIsFencedDuringNegotiation()
+            throws Exception {
+        Address worker = new Address("localhost", 5801);
+        UUID oldMemberUuid = UUID.randomUUID();
+        UUID newMemberUuid = UUID.randomUUID();
+        Map<Address, MemberImpl> members = new ConcurrentHashMap<>();
+        members.put(worker, memberWithUuid(oldMemberUuid));
+        NodeEngine nodeEngine = nodeEngineWithMembers(members);
+
+        SlotProfile oldSlot = new SlotProfile(worker, 1, new ResourceProfile(), "old-sequence");
+        WorkerProfile oldProfile =
+                workerProfile(worker, new SlotProfile[] {oldSlot}, new SlotProfile[] {}, 0);
+        TestResourceManager resourceManager =
+                new TestResourceManager(
+                        nodeEngine, oldProfile, workerProfile(worker, new SlotProfile[0]));
+
+        SeaTunnelServer server = Mockito.mock(SeaTunnelServer.class);
+        CoordinatorService coordinatorService = Mockito.mock(CoordinatorService.class);
+        Mockito.when(nodeEngine.getService(SeaTunnelServer.SERVICE_NAME)).thenReturn(server);
+        Mockito.when(server.getCoordinatorService()).thenReturn(coordinatorService);
+        Mockito.when(coordinatorService.getResourceManager()).thenReturn(resourceManager);
+
+        // The replacement's first heartbeat after joining is the unversioned negotiation probe.
+        members.put(worker, memberWithUuid(newMemberUuid));
+        SlotProfile newSlot = new SlotProfile(worker, 10, new ResourceProfile(), "new-sequence");
+        WorkerProfile replacement =
+                workerProfile(worker, new SlotProfile[] {}, new SlotProfile[] {newSlot}, 0);
+        WorkerHeartbeatOperation replacementProbe = new WorkerHeartbeatOperation(replacement);
+        replacementProbe.setNodeEngine(nodeEngine);
+        replacementProbe.setCallerUuid(newMemberUuid);
+        replacementProbe.run();
+        Assertions.assertSame(replacement, resourceManager.registerWorker.get(worker));
+        Assertions.assertEquals(
+                1, resourceManager.getUnassignedSlots(Collections.emptyMap()).size());
+
+        // The retired member's delayed legacy heartbeat has no payload identity either; its
+        // operation sender identity must still prevent it from replacing the new worker's view.
+        WorkerHeartbeatOperation delayedOldHeartbeat = new WorkerHeartbeatOperation(oldProfile);
+        delayedOldHeartbeat.setNodeEngine(nodeEngine);
+        delayedOldHeartbeat.setCallerUuid(oldMemberUuid);
+        delayedOldHeartbeat.run();
+
+        Assertions.assertSame(replacement, resourceManager.registerWorker.get(worker));
+        Assertions.assertEquals(
+                1, resourceManager.getUnassignedSlots(Collections.emptyMap()).size());
+        Assertions.assertFalse(resourceManager.slotActiveCheck(oldSlot));
     }
 
     private static NodeEngine nodeEngineWithMember(Address... workers) {
